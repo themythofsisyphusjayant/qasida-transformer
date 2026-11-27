@@ -1,0 +1,80 @@
+// Slice 4 test driver: reads weights/pilot.txt (real pilot weights),
+// runs the full pilot forward on two prompts, prints the logits.
+// Pilot config (from the checkpoint's model_cfg): vocab 512, d 256,
+// heads 8, kv_heads 4, dff 512, n_rec 4, theta 10000.
+// Run from ~/workspace/forge-v2:
+//   ulimit -s 65536 && python3 forge.py run ~/workspace/qasida-transformer/src/test_slice4.fg
+// Compare with: python3 eval/check.py eval/expected_slice4.txt <captured stdout>
+import "forward.fg";
+import "nn.fg";
+
+fn get_floats(text: str, label: str) -> [float] {
+    let lines: [str] = split(text, "\n");
+    let want: str = label + " ";
+    for line in lines {
+        if starts_with(line, want) {
+            let parts: [str] = split(line, " ");
+            let mut out: [float] = [];
+            let mut i: int = 1;
+            while i < len(parts) {
+                if len(parts[i]) > 0 {
+                    push(out, parse_float(parts[i]));
+                }
+                i = i + 1;
+            }
+            return out;
+        }
+    }
+    fail("label not found");
+    return [];
+}
+
+fn join_floats(vals: [float], decimals: int) -> str {
+    let mut out: str = "";
+    let mut i: int = 0;
+    while i < len(vals) {
+        if i > 0 {
+            out = out + " ";
+        }
+        out = out + float_to_fixed(vals[i], decimals);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn to_ids(vals: [float]) -> [int] {
+    let mut ids: [int] = [];
+    for v in vals {
+        push(ids, v as int);
+    }
+    return ids;
+}
+
+fn main() -> int {
+    let text: str = read_file("/home/hatch/workspace/qasida-transformer/weights/pilot.txt");
+    let t0: int = clock_micros();
+    let embed: [float] = get_floats(text, "EMBED");
+    let block: [float] = get_floats(text, "BLOCK");
+    let coda: [float] = get_floats(text, "CODA_NORM");
+    let ids1: [int] = to_ids(get_floats(text, "IDS"));
+    let ids2: [int] = to_ids(get_floats(text, "IDS2"));
+    let mut p: [float] = [];
+    for v in embed {
+        push(p, v);
+    }
+    for v in block {
+        push(p, v);
+    }
+    for v in coda {
+        push(p, v);
+    }
+    println("params =", len(p));
+    // pilot: vocab 512, d 256, heads 8, kv_heads 4, dff 512, n_rec 4.
+    let logits1: [float] = my_forward(ids1, p, 512, 256, 8, 4, 512, 4, 10000.0);
+    println("LOGITS1 " + join_floats(logits1, 8));
+    let logits2: [float] = my_forward(ids2, p, 512, 256, 8, 4, 512, 4, 10000.0);
+    println("LOGITS2 " + join_floats(logits2, 8));
+    let t1: int = clock_micros();
+    println("elapsed_us =", t1 - t0);
+    return 0;
+}

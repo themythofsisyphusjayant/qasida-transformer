@@ -43,3 +43,15 @@ copied anywhere and the file was never loaded.
 Cost if unblocked: the pilot forward is ~12M mult-adds at the measured
 tiny_debug pace (1M ops in 43 ms in Qasida), so roughly a second of
 compute — a one-window probe, not a long run.
+
+## Resolved — 27 Nov 2026
+
+The user approved the export in plain words ("Yes, export the pilot
+weights", ~22:48 IST). The export went ahead by the safe method only:
+`zipfile` + `pickletools.genops` opcode inspection (no unpickling, no
+execution, no copy of the `.pt` file). Recovered `model_cfg` (vocab 512,
+d 256, heads 8, kv 4, d_ff 512, **n_recurrent 4**, tied embeddings) and
+all 12 tensors (721,664 unique params); raw float32 bytes extracted with
+`numpy.frombuffer` and written as flat text to `weights/pilot.txt`.
+Verification: Qasida forward matches NumPy to 9.998e-09 on both prompts
+("once upon", "one day the dog"). See `docs/slice4.md`.
