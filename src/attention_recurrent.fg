@@ -1,0 +1,232 @@
+// Qasida port of the OpenMythos attention + recurrent block (slice 2).
+// Plain float arrays, no autograd tape (inference only).
+// Reference: openmythos/openmythos/{attention.py: GroupedQueryAttention,
+// recurrent.py: RecurrentBlock/RecurrentStack}.
+//   GQA: q/k/v projections, LLaMA half-split RoPE (my_rope_vec), KV-head
+//        repetition, causal scaled dot-product attention, o_proj.
+//   Block: pre-norm residuals, attn then SwiGLU, weights shared across
+//          the stack's iterations.
+// Flat block-params layout (offsets from my_block_layout):
+//   attn_norm_w | wq | wk | wv | wo | ffn_norm_w | wg | wu | wd
+// Weights are (in_dim, out_dim) row-major, matching my_matvec.
+// No KV cache: full-sequence forward, start_pos 0, eval mode.
+// Driver: src/test_slice2.fg. Tolerance: max abs diff < 1e-4 vs float64 NumPy.
+import "norm_rope_swiglu.fg";
+
+fn my_slice(p: [float], off: int, n: int) -> [float] {
+    let mut out: [float] = [];
+    let mut i: int = 0;
+    while i < n {
+        push(out, p[off + i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Returns [o_attn_norm, o_wq, o_wk, o_wv, o_wo, o_ffn_norm, o_wg, o_wu, o_wd, total].
+fn my_block_layout(d: int, heads: int, kv_heads: int, dff: int) -> [int] {
+    let hd: int = d / heads;
+    let q_dim: int = heads * hd;
+    let kv_dim: int = kv_heads * hd;
+    let mut out: [int] = [];
+    let mut cur: int = 0;
+    push(out, cur);
+    cur = cur + d;
+    push(out, cur);
+    cur = cur + d * q_dim;
+    push(out, cur);
+    cur = cur + d * kv_dim;
+    push(out, cur);
+    cur = cur + d * kv_dim;
+    push(out, cur);
+    cur = cur + q_dim * d;
+    push(out, cur);
+    cur = cur + d;
+    push(out, cur);
+    cur = cur + d * dff;
+    push(out, cur);
+    cur = cur + d * dff;
+    push(out, cur);
+    cur = cur + dff * d;
+    push(out, cur);
+    return out;
+}
+
+fn my_softmax(z: [float]) -> [float] {
+    let mut m: float = z[0];
+    for v in z {
+        if v > m {
+            m = v;
+        }
+    }
+    let mut tot: float = 0.0;
+    let mut e: [float] = [];
+    for v in z {
+        let ev: float = exp(v - m);
+        push(e, ev);
+        tot = tot + ev;
+    }
+    let mut out: [float] = [];
+    for v in e {
+        push(out, v / tot);
+    }
+    return out;
+}
+
+// x: (seq, d) flat. Returns (seq, d) flat.
+fn my_gqa(x: [float], seq: int, d: int, heads: int, kv_heads: int, wq: [float], wk: [float], wv: [float], wo: [float], theta: float) -> [float] {
+    let hd: int = d / heads;
+    let q_dim: int = heads * hd;
+    let kv_dim: int = kv_heads * hd;
+    let n_rep: int = heads / kv_heads;
+    // Project + rotate, per position and head.
+    let mut qs: [float] = [];
+    let mut ks: [float] = [];
+    let mut vs: [float] = [];
+    let mut t: int = 0;
+    while t < seq {
+        let xt: [float] = my_slice(x, t * d, d);
+        let qt: [float] = my_matvec(wq, xt, d, q_dim);
+        let kt: [float] = my_matvec(wk, xt, d, kv_dim);
+        let vt: [float] = my_matvec(wv, xt, d, kv_dim);
+        let mut h: int = 0;
+        while h < heads {
+            let qh: [float] = my_rope_vec(my_slice(qt, h * hd, hd), t, theta);
+            let mut i: int = 0;
+            while i < hd {
+                push(qs, qh[i]);
+                i = i + 1;
+            }
+            h = h + 1;
+        }
+        h = 0;
+        while h < kv_heads {
+            let kh: [float] = my_rope_vec(my_slice(kt, h * hd, hd), t, theta);
+            let mut i: int = 0;
+            while i < hd {
+                push(ks, kh[i]);
+                i = i + 1;
+            }
+            h = h + 1;
+        }
+        let mut i: int = 0;
+        while i < kv_dim {
+            push(vs, vt[i]);
+            i = i + 1;
+        }
+        t = t + 1;
+    }
+    // Causal attention per position and head; KV heads repeat.
+    let mut out: [float] = [];
+    t = 0;
+    while t < seq {
+        let mut y: [float] = [];
+        let mut h: int = 0;
+        while h < heads {
+            let kvh: int = h / n_rep;
+            let mut scores: [float] = [];
+            let mut j: int = 0;
+            while j <= t {
+                let mut s: float = 0.0;
+                let mut i: int = 0;
+                while i < hd {
+                    s = s + qs[(t * heads + h) * hd + i] * ks[(j * kv_heads + kvh) * hd + i];
+                    i = i + 1;
+                }
+                push(scores, s / sqrt(hd as float));
+                j = j + 1;
+            }
+            let w: [float] = my_softmax(scores);
+            let mut i: int = 0;
+            while i < hd {
+                let mut s: float = 0.0;
+                j = 0;
+                while j <= t {
+                    s = s + w[j] * vs[(j * kv_heads + kvh) * hd + i];
+                    j = j + 1;
+                }
+                push(y, s);
+                i = i + 1;
+            }
+            h = h + 1;
+        }
+        let ot: [float] = my_matvec(wo, y, d, d);
+        let mut i: int = 0;
+        while i < d {
+            push(out, ot[i]);
+            i = i + 1;
+        }
+        t = t + 1;
+    }
+    return out;
+}
+
+fn my_rmsnorm_rows(x: [float], seq: int, d: int, w: [float], eps: float) -> [float] {
+    let mut out: [float] = [];
+    let mut t: int = 0;
+    while t < seq {
+        let row: [float] = my_rmsnorm(my_slice(x, t * d, d), w, eps);
+        let mut i: int = 0;
+        while i < d {
+            push(out, row[i]);
+            i = i + 1;
+        }
+        t = t + 1;
+    }
+    return out;
+}
+
+fn my_add(a: [float], b: [float]) -> [float] {
+    let mut out: [float] = [];
+    let mut i: int = 0;
+    while i < len(a) {
+        push(out, a[i] + b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// One recurrent block on (seq, d) flat x; p is the flat block params.
+fn my_block(x: [float], p: [float], seq: int, d: int, heads: int, kv_heads: int, dff: int, theta: float) -> [float] {
+    let lay: [int] = my_block_layout(d, heads, kv_heads, dff);
+    let hd: int = d / heads;
+    let q_dim: int = heads * hd;
+    let kv_dim: int = kv_heads * hd;
+    let an: [float] = my_slice(p, lay[0], d);
+    let wq: [float] = my_slice(p, lay[1], d * q_dim);
+    let wk: [float] = my_slice(p, lay[2], d * kv_dim);
+    let wv: [float] = my_slice(p, lay[3], d * kv_dim);
+    let wo: [float] = my_slice(p, lay[4], q_dim * d);
+    let fn_: [float] = my_slice(p, lay[5], d);
+    let wg: [float] = my_slice(p, lay[6], d * dff);
+    let wu: [float] = my_slice(p, lay[7], d * dff);
+    let wd: [float] = my_slice(p, lay[8], dff * d);
+    let xn: [float] = my_rmsnorm_rows(x, seq, d, an, 0.00001);
+    let a: [float] = my_gqa(xn, seq, d, heads, kv_heads, wq, wk, wv, wo, theta);
+    let x2: [float] = my_add(x, a);
+    let hn: [float] = my_rmsnorm_rows(x2, seq, d, fn_, 0.00001);
+    // SwiGLU per row.
+    let mut f: [float] = [];
+    let mut t: int = 0;
+    while t < seq {
+        let row: [float] = my_swiglu(my_slice(hn, t * d, d), wg, wu, wd, d, dff);
+        let mut i: int = 0;
+        while i < d {
+            push(f, row[i]);
+            i = i + 1;
+        }
+        t = t + 1;
+    }
+    return my_add(x2, f);
+}
+
+// The shared block applied n_rec times with the SAME params.
+fn my_stack(x: [float], p: [float], seq: int, d: int, heads: int, kv_heads: int, dff: int, n_rec: int, theta: float) -> [float] {
+    let mut cur: [float] = x;
+    let mut i: int = 0;
+    while i < n_rec {
+        cur = my_block(cur, p, seq, d, heads, kv_heads, dff, theta);
+        i = i + 1;
+    }
+    return cur;
+}

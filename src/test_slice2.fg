@@ -1,0 +1,64 @@
+// Slice 2 test driver: reads eval/vectors_slice2.txt, runs GQA, one
+// recurrent block, and the 2-iteration stack, prints labeled outputs.
+// Run from ~/workspace/forge-v2:
+//   ulimit -s 65536 && python3 forge.py run ~/workspace/qasida-transformer/src/test_slice2.fg
+// Compare with: python3 eval/check.py eval/expected_slice2.txt <captured stdout>
+import "attention_recurrent.fg";
+import "nn.fg";
+
+fn get_floats(text: str, label: str) -> [float] {
+    let lines: [str] = split(text, "\n");
+    let want: str = label + " ";
+    for line in lines {
+        if starts_with(line, want) {
+            let parts: [str] = split(line, " ");
+            let mut out: [float] = [];
+            let mut i: int = 1;
+            while i < len(parts) {
+                if len(parts[i]) > 0 {
+                    push(out, parse_float(parts[i]));
+                }
+                i = i + 1;
+            }
+            return out;
+        }
+    }
+    fail("label not found");
+    return [];
+}
+
+fn join_floats(vals: [float], decimals: int) -> str {
+    let mut out: str = "";
+    let mut i: int = 0;
+    while i < len(vals) {
+        if i > 0 {
+            out = out + " ";
+        }
+        out = out + float_to_fixed(vals[i], decimals);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() -> int {
+    let text: str = read_file("/home/hatch/workspace/qasida-transformer/eval/vectors_slice2.txt");
+    let t0: int = clock_micros();
+    // GQA alone: d 8, heads 2, kv_heads 1, seq 4.
+    let gx: [float] = get_floats(text, "GQA_X");
+    let wq: [float] = get_floats(text, "GQA_WQ");
+    let wk: [float] = get_floats(text, "GQA_WK");
+    let wv: [float] = get_floats(text, "GQA_WV");
+    let wo: [float] = get_floats(text, "GQA_WO");
+    let gy: [float] = my_gqa(gx, 4, 8, 2, 1, wq, wk, wv, wo, 10000.0);
+    println("GQA_Y " + join_floats(gy, 8));
+    // One block + the 2-iteration stack: d 8, heads 2, kv 1, dff 16, seq 4.
+    let bp: [float] = get_floats(text, "BLOCK_P");
+    let bx: [float] = get_floats(text, "BLOCK_X");
+    let by: [float] = my_block(bx, bp, 4, 8, 2, 1, 16, 10000.0);
+    println("BLOCK_Y " + join_floats(by, 8));
+    let sy: [float] = my_stack(bx, bp, 4, 8, 2, 1, 16, 2, 10000.0);
+    println("STACK_Y " + join_floats(sy, 8));
+    let t1: int = clock_micros();
+    println("elapsed_us =", t1 - t0);
+    return 0;
+}
