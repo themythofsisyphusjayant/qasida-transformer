@@ -1,0 +1,81 @@
+// Slice 1 test driver: reads eval/vectors_slice1.txt, runs the ops in
+// src/norm_rope_swiglu.fg, prints the outputs as labeled lines.
+// Run from ~/workspace/forge-v2:
+//   ulimit -s 65536 && python3 forge.py run ~/workspace/qasida-transformer/src/test_slice1.fg
+// Compare with: python3 eval/check_slice1.py <captured stdout>
+import "norm_rope_swiglu.fg";
+import "nn.fg";
+
+fn get_floats(text: str, label: str) -> [float] {
+    let lines: [str] = split(text, "\n");
+    let want: str = label + " ";
+    for line in lines {
+        if starts_with(line, want) {
+            let parts: [str] = split(line, " ");
+            let mut out: [float] = [];
+            let mut i: int = 1;
+            while i < len(parts) {
+                if len(parts[i]) > 0 {
+                    push(out, parse_float(parts[i]));
+                }
+                i = i + 1;
+            }
+            return out;
+        }
+    }
+    fail("label not found");
+    return [];
+}
+
+fn get_int(text: str, label: str) -> int {
+    let vals: [float] = get_floats(text, label);
+    if len(vals) == 0 {
+        fail("label not found");
+    }
+    return vals[0] as int;
+}
+
+fn join_floats(vals: [float], decimals: int) -> str {
+    let mut out: str = "";
+    let mut i: int = 0;
+    while i < len(vals) {
+        if i > 0 {
+            out = out + " ";
+        }
+        out = out + float_to_fixed(vals[i], decimals);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() -> int {
+    let text: str = read_file("/home/hatch/workspace/qasida-transformer/eval/vectors_slice1.txt");
+    let t0: int = clock_micros();
+    // RMSNorm, normal case.
+    let xn: [float] = get_floats(text, "RMSNORM_X");
+    let wn: [float] = get_floats(text, "RMSNORM_W");
+    let yn: [float] = my_rmsnorm(xn, wn, 0.00001);
+    println("RMSNORM_Y " + join_floats(yn, 8));
+    // RMSNorm, zeros edge case.
+    let x0: [float] = get_floats(text, "RMSNORM0_X");
+    let w0: [float] = get_floats(text, "RMSNORM0_W");
+    let y0: [float] = my_rmsnorm(x0, w0, 0.00001);
+    println("RMSNORM0_Y " + join_floats(y0, 8));
+    // RoPE, pos 3 and pos 7, head_dim 16, theta 10000.
+    let r1: [float] = get_floats(text, "ROPE_X");
+    let ry1: [float] = my_rope_vec(r1, 3, 10000.0);
+    println("ROPE_Y " + join_floats(ry1, 8));
+    let r2: [float] = get_floats(text, "ROPE2_X");
+    let ry2: [float] = my_rope_vec(r2, 7, 10000.0);
+    println("ROPE2_Y " + join_floats(ry2, 8));
+    // SwiGLU, d 8 -> dff 16 -> d 8.
+    let sx: [float] = get_floats(text, "SWIGLU_X");
+    let wg: [float] = get_floats(text, "SWIGLU_WGATE");
+    let wu: [float] = get_floats(text, "SWIGLU_WUP");
+    let wd: [float] = get_floats(text, "SWIGLU_WDOWN");
+    let sy: [float] = my_swiglu(sx, wg, wu, wd, 8, 16);
+    println("SWIGLU_Y " + join_floats(sy, 8));
+    let t1: int = clock_micros();
+    println("elapsed_us =", t1 - t0);
+    return 0;
+}

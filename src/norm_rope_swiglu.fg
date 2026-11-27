@@ -1,0 +1,89 @@
+// Qasida port of the OpenMythos primitives (slice 1).
+// Plain float arrays, no autograd tape: these are inference ops.
+// Reference: openmythos/openmythos/{embeddings,attention,moe}.py
+//   RMSNorm: x * rsqrt(mean(x^2) + eps) * weight   (weight + eps: unlike
+//            stdlib ll_rmsnorm, which has neither)
+//   RoPE:    LLaMA half-split rotation (first d/2 vs last d/2 dims),
+//            NOT stdlib rope.fg's pairwise rotation.
+//   SwiGLU:  down(silu(gate(x)) * up(x)), linears bias-free, weights
+//            stored (in_dim, out_dim) row-major: w[i * out_dim + j].
+// The NumPy reference lives in eval/gen_slice1.py; the driver is
+// src/test_slice1.fg. Tolerance: max abs diff < 1e-4 vs float64 NumPy.
+
+fn my_rmsnorm(x: [float], w: [float], eps: float) -> [float] {
+    let n: int = len(x);
+    if n == 0 {
+        fail("my_rmsnorm: empty input");
+    }
+    let mut ss: float = 0.0;
+    for v in x {
+        ss = ss + v * v;
+    }
+    let inv: float = 1.0 / sqrt(ss / (n as float) + eps);
+    let mut out: [float] = [];
+    let mut i: int = 0;
+    while i < n {
+        push(out, x[i] * inv * w[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn my_silu(x: float) -> float {
+    return x / (1.0 + exp(-x));
+}
+
+fn my_matvec(w: [float], x: [float], in_dim: int, out_dim: int) -> [float] {
+    let mut out: [float] = [];
+    let mut j: int = 0;
+    while j < out_dim {
+        let mut s: float = 0.0;
+        let mut i: int = 0;
+        while i < in_dim {
+            s = s + x[i] * w[i * out_dim + j];
+            i = i + 1;
+        }
+        push(out, s);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn my_swiglu(x: [float], w_gate: [float], w_up: [float], w_down: [float], d: int, dff: int) -> [float] {
+    let g: [float] = my_matvec(w_gate, x, d, dff);
+    let u: [float] = my_matvec(w_up, x, d, dff);
+    let mut h: [float] = [];
+    let mut i: int = 0;
+    while i < dff {
+        push(h, my_silu(g[i]) * u[i]);
+        i = i + 1;
+    }
+    return my_matvec(w_down, h, dff, d);
+}
+
+fn my_rope_vec(x: [float], pos: int, theta: float) -> [float] {
+    let d: int = len(x);
+    let half: int = d / 2;
+    let mut out: [float] = [];
+    // First half: x1 * cos - x2 * sin.
+    let mut i: int = 0;
+    while i < half {
+        let freq: float = pow(theta, -2.0 * (i as float) / (d as float));
+        let angle: float = (pos as float) * freq;
+        let c: float = cos(angle);
+        let s: float = sin(angle);
+        push(out, x[i] * c - x[i + half] * s);
+        i = i + 1;
+    }
+    // Second half: x1 * sin + x2 * cos.
+    i = 0;
+    while i < half {
+        let freq: float = pow(theta, -2.0 * (i as float) / (d as float));
+        let angle: float = (pos as float) * freq;
+        let c: float = cos(angle);
+        let s: float = sin(angle);
+        push(out, x[i] * s + x[i + half] * c);
+        i = i + 1;
+    }
+    return out;
+}
