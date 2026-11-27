@@ -1,0 +1,51 @@
+// Qasida port of the OpenMythos full forward (slice 3).
+// Prelude (token embedding) -> shared recurrent block x n_rec -> coda
+// (final RMSNorm) -> tied lm_head. Plain float arrays, no autograd tape.
+// Reference: openmythos/openmythos/model.py + eval/ref_mythos.py.
+// Flat model-params layout:
+//   embed (vocab*d) | block params (my_block_layout) | coda_norm_w (d)
+// Driver: src/test_slice3.fg. Tolerance: max abs diff < 1e-4 vs float64 NumPy.
+import "attention_recurrent.fg";
+
+fn my_embed(table: [float], d: int, ids: [int]) -> [float] {
+    let mut out: [float] = [];
+    for id in ids {
+        let mut i: int = 0;
+        while i < d {
+            push(out, table[id * d + i]);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn my_forward(ids: [int], p: [float], vocab: int, d: int, heads: int, kv_heads: int, dff: int, n_rec: int, theta: float) -> [float] {
+    let lay: [int] = my_block_layout(d, heads, kv_heads, dff);
+    let block_total: int = lay[9];
+    let embed: [float] = my_slice(p, 0, vocab * d);
+    let block_p: [float] = my_slice(p, vocab * d, block_total);
+    let coda: [float] = my_slice(p, vocab * d + block_total, d);
+    let seq: int = len(ids);
+    let x0: [float] = my_embed(embed, d, ids);
+    let xs: [float] = my_stack(x0, block_p, seq, d, heads, kv_heads, dff, n_rec, theta);
+    let xn: [float] = my_rmsnorm_rows(xs, seq, d, coda, 0.00001);
+    // Tied head: logits[t, v] = dot(xn[t], embed[v]).
+    let mut logits: [float] = [];
+    let mut t: int = 0;
+    while t < seq {
+        let xt: [float] = my_slice(xn, t * d, d);
+        let mut v: int = 0;
+        while v < vocab {
+            let mut s: float = 0.0;
+            let mut i: int = 0;
+            while i < d {
+                s = s + xt[i] * embed[v * d + i];
+                i = i + 1;
+            }
+            push(logits, s);
+            v = v + 1;
+        }
+        t = t + 1;
+    }
+    return logits;
+}
